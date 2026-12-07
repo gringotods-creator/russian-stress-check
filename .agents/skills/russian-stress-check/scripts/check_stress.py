@@ -385,11 +385,14 @@ def report(result):
 
 
 def finding_line(item):
-    address = f"- `{timestamp(item.time)}` · прозвучало **{item.spoken}**"
+    address = (
+        f"- `{timestamp(item.time)}` · как сказано — **{item.spoken}**"
+        f" · как правильно — **{item.expected}**"
+    )
     if item.context is None:
-        return f"{address} · правильно **{item.expected}**"
+        return address
     context = " ".join(item.context.split())
-    return f"{address} · ожидается **{item.expected}** · сверить по контексту «{context}»"
+    return f"{address} (предварительно) · сверить по контексту «{context}»"
 
 
 def unit_interval(value):
