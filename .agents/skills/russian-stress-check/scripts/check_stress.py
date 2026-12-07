@@ -17,8 +17,8 @@ import tempfile
 import unicodedata
 import warnings
 import wave
-from xml.etree import ElementTree
-from zipfile import ZipFile
+
+from script_text import parse_script, read_script
 
 
 RATE = 16000
@@ -26,7 +26,6 @@ ACUTE = "\u0301"
 VOWELS = "аеёиоуыэюя"
 TOKEN = re.compile(r"[\w+\u0301\u0341]+(?:-[\w+\u0301\u0341]+)*")
 RUSSIAN = re.compile(r"[а-яё]+", re.IGNORECASE)
-CAPTION_TIME = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s+-->")
 METER_REPO = "siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf"
 METER_REVISION = "c16b3af3db3095120efc1ebb73f6522442bcb3b1"
 METER_FILES = {
@@ -62,6 +61,7 @@ class Finding:
     spoken: str
     expected: str
     context: str | None
+    scene: str | None = None
 
 
 @dataclass
@@ -70,45 +70,11 @@ class Result:
     matched: int = 0
     checked: int = 0
     findings: list[Finding] = field(default_factory=list)
+    silent_scenes: tuple[str, ...] = ()
 
 
 def progress(message):
     print(message, file=sys.stderr, flush=True)
-
-
-def read_script(path):
-    suffix = path.suffix.lower()
-    if suffix == ".docx":
-        namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        with ZipFile(path) as archive:
-            root = ElementTree.fromstring(archive.read("word/document.xml"))
-        text = "\n".join(
-            "".join(node.text or "" for node in paragraph.findall(".//w:t", namespace))
-            for paragraph in root.findall(".//w:p", namespace)
-        )
-    elif suffix in {".txt", ".md", ".srt", ".vtt"}:
-        data = path.read_bytes()
-        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-            text = data.decode("utf-16")
-        else:
-            try:
-                text = data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = data.decode("cp1251")
-        if suffix in {".srt", ".vtt"}:
-            captions = []
-            in_cue = False
-            for line in text.splitlines():
-                if CAPTION_TIME.search(line):
-                    in_cue = True
-                elif not line.strip():
-                    in_cue = False
-                elif in_cue:
-                    captions.append(re.sub(r"<[^>]*>", "", line))
-            text = "\n".join(captions)
-    else:
-        raise ValueError("Поддерживаются TXT, MD, DOCX, SRT и VTT.")
-    return unicodedata.normalize("NFC", text)
 
 
 def plain(word):
@@ -191,7 +157,7 @@ def get_norms(text, tokens, accent):
     return norms
 
 
-def anchor_runs(reference, spoken):
+def anchor_runs(reference, spoken, scenes):
     anchors = matching_pairs([key(word) for word in reference], [word.key for word in spoken])
     run = []
     for ref, heard in anchors:
@@ -199,7 +165,8 @@ def anchor_runs(reference, spoken):
             continue
         if run:
             last_ref, last_heard = run[-1]
-            if (ref - last_ref > 3 or heard - last_heard > 3
+            if (scenes[ref] != scenes[last_ref]
+                    or ref - last_ref > 3 or heard - last_heard > 3
                     or spoken[heard].start - spoken[last_heard].end > 1.15
                     or spoken[heard].end - spoken[run[0][1]].start > 12):
                 yield run
@@ -323,13 +290,14 @@ def prepare(runtime):
     (runtime / "ready").touch()
 
 
-def assess(wav_file, reference, spoken, norms, meter, head, min_margin, min_alignment):
+def assess(wav_file, reference, spoken, norms, meter, head, min_margin, min_alignment, scenes=None):
     import numpy as np
 
     result = Result(sum(eligible(word) for word in reference))
+    scenes = scenes if scenes is not None else (None,) * len(reference)
     with wave.open(str(wav_file), "rb") as recording:
         length = recording.getnframes()
-        for run in anchor_runs(reference, spoken):
+        for run in anchor_runs(reference, spoken, scenes):
             indices = range(run[0][0], run[-1][0] + 1)
             candidates = [i for i in indices if eligible(reference[i])]
             result.matched += len(candidates)
@@ -370,7 +338,7 @@ def assess(wav_file, reference, spoken, norms, meter, head, min_margin, min_alig
                 if stress != norm.index:
                     result.findings.append(Finding(
                         time, mark_stress(reference[i], stress),
-                        mark_stress(norm.word, norm.index), norm.context,
+                        mark_stress(norm.word, norm.index), norm.context, scenes[i],
                     ))
     return result
 
@@ -388,31 +356,40 @@ def report(result):
     findings = sorted(result.findings, key=lambda item: item.time)
     confirmed = [item for item in findings if item.context is None]
     contextual = [item for item in findings if item.context is not None]
-    if confirmed:
-        lines += [
-            f"- `{timestamp(item.time)}` · прозвучало **{item.spoken}** · "
-            f"правильно **{item.expected}**"
-            for item in confirmed
-        ]
-    elif result.checked:
-        lines.append("Среди проверенных слов уверенных расхождений нет.")
+    if not confirmed:
+        lines.append("Среди проверенных слов уверенных расхождений нет." if result.checked
+                     else "Уверенно проверить ударение не удалось ни в одном слове.")
+    if any(item.scene is not None for item in findings):
+        by_scene = {}
+        for item in findings:
+            by_scene.setdefault(item.scene, []).append(item)
+        for scene, items in by_scene.items():
+            if lines[-1]:
+                lines.append("")
+            lines += [f"## Сцена {scene}" if scene is not None else "## Сцена без номера", ""]
+            lines.extend(finding_line(item) for item in items)
     else:
-        lines.append("Уверенно проверить ударение не удалось ни в одном слове.")
-    if contextual:
-        lines += ["", "## Сверить по контексту", ""]
-        for item in contextual:
-            context = " ".join(item.context.split())
-            lines.append(
-                f"- `{timestamp(item.time)}` · прозвучало **{item.spoken}** · "
-                f"ожидается **{item.expected}** · «{context}»"
-            )
+        lines.extend(finding_line(item) for item in confirmed)
+        if contextual:
+            lines += ["", "## Сверить по контексту", ""]
+            lines.extend(finding_line(item) for item in contextual)
     lines += [
         "",
         f"Проверено **{result.checked}** из **{result.total}** многосложных русских слов.",
         f"Без сопоставления с записью — {result.total - result.matched}. "
         f"Сопоставлены, но пропущены при проверке — {result.matched - result.checked}.",
     ]
+    if result.silent_scenes:
+        lines.append("Сцены без выделенных реплик — " + ", ".join(result.silent_scenes) + ".")
     return "\n".join(lines) + "\n"
+
+
+def finding_line(item):
+    address = f"- `{timestamp(item.time)}` · прозвучало **{item.spoken}**"
+    if item.context is None:
+        return f"{address} · правильно **{item.expected}**"
+    context = " ".join(item.context.split())
+    return f"{address} · ожидается **{item.expected}** · сверить по контексту «{context}»"
 
 
 def unit_interval(value):
@@ -457,7 +434,8 @@ def main(argv=None):
         if not (runtime / "ready").is_file():
             raise RuntimeError(f"Модели в {runtime} ещё не подготовлены. Выполни --prepare.")
         os.environ["HF_HUB_OFFLINE"] = "1"
-        text = read_script(args.text)
+        script = parse_script(read_script(args.text), captions=args.text.suffix.lower() in {".srt", ".vtt"})
+        text = script.text
         tokens = tokenize(text)
         reference = [token.group() for token in tokens]
         if not any(eligible(word) for word in reference):
@@ -474,9 +452,10 @@ def main(argv=None):
                 meter, head = load_meter(runtime)
                 norms = get_norms(text, tokens, load_accent(runtime))
                 result = assess(wav_file, reference, spoken, norms, meter, head,
-                                args.min_margin, args.min_alignment)
+                                args.min_margin, args.min_alignment, script.scene_numbers(tokens))
             else:
                 result = Result(sum(eligible(word) for word in reference))
+        result.silent_scenes = script.silent_scenes
         rendered = report(result)
         if args.output:
             args.output.write_text(rendered, encoding="utf-8")
