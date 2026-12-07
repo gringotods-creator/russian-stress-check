@@ -62,6 +62,7 @@ class Finding:
     expected: str
     context: str | None
     scene: str | None = None
+    word_index: int | None = None
 
 
 @dataclass
@@ -338,7 +339,7 @@ def assess(wav_file, reference, spoken, norms, meter, head, min_margin, min_alig
                 if stress != norm.index:
                     result.findings.append(Finding(
                         time, mark_stress(reference[i], stress),
-                        mark_stress(norm.word, norm.index), norm.context, scenes[i],
+                        mark_stress(norm.word, norm.index), norm.context, scenes[i], i,
                     ))
     return result
 
@@ -351,7 +352,37 @@ def timestamp(seconds):
     return f"{hours:02d}:{short}" if hours else short
 
 
-def report(result):
+def scenes_for_revoice(script, tokens, findings):
+    edits = {}
+    for item in findings:
+        if item.scene is None or item.word_index is None or item.context is not None:
+            continue
+        token = tokens[item.word_index]
+        original = token.group()
+        if key(original) != key(item.expected):
+            continue
+        if original.isupper():
+            corrected = item.expected.upper()
+        elif original[0].isupper():
+            corrected = item.expected[0].upper() + item.expected[1:]
+        else:
+            corrected = item.expected[0].lower() + item.expected[1:]
+        edits.setdefault(item.scene, {})[token.start()] = (token.end(), corrected)
+
+    scenes = {}
+    for index, (start, name) in enumerate(script.scene_starts):
+        if name not in edits:
+            continue
+        end = script.scene_starts[index + 1][0] if index + 1 < len(script.scene_starts) else len(script.text)
+        speech = script.text[start:end]
+        for offset, (last, corrected) in sorted(edits[name].items(), reverse=True):
+            if start <= offset < end:
+                speech = speech[:offset - start] + corrected + speech[last - start:]
+        scenes.setdefault(name, []).append(speech.strip())
+    return {name: "\n\n".join(parts) for name, parts in scenes.items()}
+
+
+def report(result, revoice=None):
     lines = ["# Проверка ударений", ""]
     findings = sorted(result.findings, key=lambda item: item.time)
     confirmed = [item for item in findings if item.context is None]
@@ -381,6 +412,10 @@ def report(result):
     ]
     if result.silent_scenes:
         lines.append("Сцены без выделенных реплик — " + ", ".join(result.silent_scenes) + ".")
+    if revoice:
+        lines += ["", "## Сцены для переозвучки"]
+        for scene, speech in revoice.items():
+            lines += ["", f"### Сцена {scene}", "", speech]
     return "\n".join(lines) + "\n"
 
 
@@ -459,7 +494,7 @@ def main(argv=None):
             else:
                 result = Result(sum(eligible(word) for word in reference))
         result.silent_scenes = script.silent_scenes
-        rendered = report(result)
+        rendered = report(result, scenes_for_revoice(script, tokens, result.findings))
         if args.output:
             args.output.write_text(rendered, encoding="utf-8")
             print(str(args.output.resolve()))
