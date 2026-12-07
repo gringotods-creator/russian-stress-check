@@ -1,0 +1,4 @@
+faster-whisper==1.2.0
+ruaccent==1.5.8.3
+transformers>=4.53,<5
+huggingface-hub>=0.33,<1
